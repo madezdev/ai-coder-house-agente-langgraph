@@ -34,7 +34,7 @@ python -m order_agent.demo --hilo demo-102 # o un thread_id elegido
 python -m unittest discover -s tests -t .  # pruebas, sin llamar a la API
 ```
 
-La demo hace dos preguntas en el mismo hilo: "¿Cuántos pedidos tuvo el cliente 102 y cuál fue el total?" y después "¿y el último?". Muestra cada paso en la consola y guarda la traza en `trazas/<hilo>.json` y `trazas/<hilo>.log`. Si se repite un `--hilo`, el agente sigue la conversación que ya tenía ese hilo, y la traza de ese hilo se reescribe con los turnos nuevos.
+La demo hace dos preguntas en el mismo hilo: "¿Cuántos pedidos tuvo el cliente 102 y cuál fue el total?" y después "¿y el último?". Muestra cada paso en la consola y guarda la traza en `trazas/<hilo>.json` y `trazas/<hilo>.log`. Si se repite un `--hilo`, el agente sigue la conversación que ya tenía ese hilo, y la traza de ese hilo se reescribe con los turnos nuevos. La traza se escribe después de cada turno: si el segundo falla, queda la del primero.
 
 ## Qué pide la consigna y dónde está
 
@@ -42,7 +42,7 @@ La demo hace dos preguntas en el mismo hilo: "¿Cuántos pedidos tuvo el cliente
 | --- | --- |
 | Estado del agente que hereda de `MessagesState` | `AgentState` en `order_agent/graph.py` |
 | Nodo del modelo con `llm.bind_tools()` | `build_graph` en `order_agent/graph.py` |
-| `ToolNode` y arista condicional con `tools_condition` | `build_graph` en `order_agent/graph.py` |
+| `ToolNode` y arista condicional con `tools_condition` | `build_graph` y `route_after_model` en `order_agent/graph.py` |
 | Grafo cíclico: de las herramientas se vuelve al modelo | `builder.add_edge(TOOLS_NODE, MODEL_NODE)` en `order_agent/graph.py` |
 | Dos herramientas `@tool` con docstrings detallados | `buscar_cliente` y `buscar_pedidos` en `order_agent/tools.py` |
 | Base de pedidos simulada | `order_agent/data.py` |
@@ -78,12 +78,13 @@ flowchart LR
     S((START)) --> M[modelo]
     M -- "pide herramientas" --> T[tools]
     T --> M
+    M -- "argumentos que no son JSON" --> M
     M -- "responde" --> E((END))
 ```
 
 - **Estado**: `AgentState` hereda de `MessagesState`. Su única clave, `messages`, usa el reducer `add_messages`: cada nodo devuelve solo sus mensajes nuevos y el reducer los agrega al historial del hilo.
 - **Nodo `modelo`**: arma el prompt con las instrucciones del sistema y la ventana de mensajes recortada, y llama al modelo con las herramientas enlazadas por `bind_tools`. Las instrucciones le piden que, antes de cada llamada, escriba en una línea qué va a buscar: ese texto es el razonamiento que muestra la traza.
-- **Arista condicional**: `tools_condition` mira el último mensaje. Si el modelo pidió herramientas va a `tools`, y si no termina.
+- **Arista condicional**: `tools_condition` mira el último mensaje. Si el modelo pidió herramientas va a `tools`, y si no termina. `route_after_model` lo envuelve para un solo caso más: si el modelo escribió una llamada con argumentos que no son JSON, el nodo `modelo` ya la respondió con un error y el grafo vuelve al modelo (ver [Errores](#errores)).
 - **Nodo `tools`**: un `ToolNode` ejecuta las llamadas pedidas y devuelve un `ToolMessage` por cada una. De ahí el grafo vuelve siempre al modelo, que lee el resultado y decide si necesita otra herramienta o si ya puede responder.
 
 ### Herramientas
@@ -111,7 +112,12 @@ Una búsqueda que falla no corta el grafo: la herramienta lanza una `ToolExcepti
 | Número en lugar de cuenta (`buscar_pedidos("102")`) | `Error: '102' no es una cuenta...` y sugiere `buscar_cliente` | Busca la cuenta y reintenta |
 | Cuenta inexistente | `Error: la cuenta CTA-ZZZZ no existe...` | Vuelve a buscar al cliente |
 
-Una cuenta sin pedidos no es un error: devuelve cantidad 0.
+Una cuenta sin pedidos no es un error: devuelve cantidad 0. Los errores repiten el argumento recibido hasta 40 caracteres, para que uno enorme no llene el contexto.
+
+Dos fallas del modelo se resuelven antes de llegar a las herramientas:
+
+- **Argumentos que no son JSON**: ChatOpenAI deja esas llamadas en `invalid_tool_calls`, que `tools_condition` no ve. Sin más, el turno terminaría sin respuesta y la llamada quedaría en el hilo sin resultado. El nodo `modelo` responde cada llamada de ese mensaje con un `ToolMessage` de error y el grafo vuelve al modelo, que la repite con argumentos válidos.
+- **Un número de cliente de más de 64 bits**: es JSON válido, pero el checkpointer guarda los mensajes con msgpack, que no admite enteros de ese tamaño. `storable_reply` lo pasa como texto, Pydantic lo vuelve a convertir y la herramienta responde que el cliente no existe.
 
 ### Memoria
 
@@ -142,10 +148,11 @@ Ninguna prueba llama a la API: `tests/fakes.py` tiene un modelo de chat que resp
 | `test_tools.py` | Búsquedas por número y por nombre, pedidos ordenados con cantidad y total, y cada error devuelto como `ToolMessage` con estado `error` |
 | `test_graph.py` | El ciclo con dos llamadas antes de responder, el reintento después de un error, la aclaración ante un cliente inexistente, la memoria por `thread_id` (también reabriendo SQLite), el corte por `recursion_limit` y el recorte de mensajes |
 | `test_demo.py` | Lectura del `.env`, el formato de la traza y la demo completa, con el modelo falso y una base SQLite temporal |
+| `test_edge_cases.py` | Casos borde: nombres con espacios dobles o solo tildes, cuentas con caracteres parecidos, argumentos de tipo incorrecto o que no son JSON, números de más de 64 bits, dos turnos a la vez en un hilo, la ventana de contexto con cualquier presupuesto y una falla del modelo en el segundo turno de la demo |
 
 ## Limitaciones conocidas
 
 - La base es simulada y vive en memoria: cinco clientes y siete pedidos.
 - `trim_messages` limita lo que recibe el modelo, no lo que se guarda: el checkpoint conserva el hilo completo y crece con cada turno.
 - `count_tokens_approximately` estima unos cuatro caracteres por token. Para el límite de la ventana alcanza, pero no es el conteo exacto del modelo.
-- SQLite sirve para un proceso local. Varios procesos escribiendo el mismo hilo a la vez necesitarían un checkpointer como el de Postgres.
+- Dos turnos a la vez en un mismo hilo se ejecutan uno después del otro (`run_turn` toma un lock por `thread_id`), pero solo dentro de un proceso. Varios procesos escribiendo el mismo hilo a la vez necesitarían un checkpointer como el de Postgres.
