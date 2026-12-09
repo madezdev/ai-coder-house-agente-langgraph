@@ -37,18 +37,23 @@ def _customer_by_id(customer_id: int) -> dict:
     )
 
 
-def _customer_by_name(name: str) -> dict:
-    wanted = _fold(name.strip())
+def _quote(text: str, limit: int = 40) -> str:
+    """The argument as the error repeats it, cut so a huge one does not flood the context."""
+    return repr(text if len(text) <= limit else text[:limit] + "…")
+
+
+def _customer_by_name(name: str, wanted: str) -> dict:
     matches = [customer for customer in CUSTOMERS if wanted in _fold(customer["nombre"])]
     if not matches:
         raise ToolException(
-            f"Error: ningún cliente se llama {name!r}. Pedile al usuario el número de cliente."
+            f"Error: ningún cliente se llama {_quote(name)}. Pedile al usuario el número "
+            "de cliente."
         )
     if len(matches) > 1:
         candidates = "; ".join(f"{c['id']} {c['nombre']} ({c['ciudad']})" for c in matches)
         raise ToolException(
-            f"Error: {name!r} es ambiguo, coincide con {len(matches)} clientes: {candidates}. "
-            "Pedile al usuario que aclare cuál es."
+            f"Error: {_quote(name)} es ambiguo, coincide con {len(matches)} clientes: "
+            f"{candidates}. Pedile al usuario que aclare cuál es."
         )
     return matches[0]
 
@@ -77,8 +82,10 @@ def buscar_cliente(cliente_id: int | None = None, nombre: str | None = None) -> 
     """
     if cliente_id is not None:
         return _to_json(_customer_by_id(cliente_id))
-    if nombre and nombre.strip():
-        return _to_json(_customer_by_name(nombre))
+    # Spaces collapsed and accents dropped: a name of lone accent marks folds to nothing.
+    wanted = _fold(" ".join((nombre or "").split()))
+    if wanted:
+        return _to_json(_customer_by_name(nombre, wanted))
     raise ToolException(
         "Error: dato incompleto, falta cliente_id o nombre. Pedile al usuario el número de "
         "cliente o su nombre."
@@ -108,10 +115,10 @@ def buscar_pedidos(cuenta: str) -> str:
         - La cuenta no existe: volvé a buscar al cliente. No inventes una cuenta.
     """
     account = cuenta.strip().upper()
-    if not ACCOUNT_PATTERN.match(account):
+    if not ACCOUNT_PATTERN.fullmatch(account):
         raise ToolException(
-            f"Error: {cuenta!r} no es una cuenta; el formato es CTA-XXXX. Si tenés el número o "
-            "el nombre del cliente, buscá primero su cuenta con buscar_cliente."
+            f"Error: {_quote(cuenta)} no es una cuenta; el formato es CTA-XXXX. Si tenés el "
+            "número o el nombre del cliente, buscá primero su cuenta con buscar_cliente."
         )
     if all(customer["cuenta"] != account for customer in CUSTOMERS):
         raise ToolException(
