@@ -29,7 +29,7 @@ logger = logging.getLogger("order_agent.demo")
 
 
 def thread_id_arg(value: str) -> str:
-    if not THREAD_PATTERN.match(value):
+    if not THREAD_PATTERN.fullmatch(value):
         raise argparse.ArgumentTypeError("usa letras, números, guiones o guiones bajos")
     return value
 
@@ -37,6 +37,7 @@ def thread_id_arg(value: str) -> str:
 async def run_demo(thread_id: str) -> None:
     settings = settings_from_env()
     llm = chat_model_for(settings)
+    started = datetime.now().isoformat(timespec="seconds")
     turns: list[Turn] = []
     for question in QUESTIONS:
         async with AsyncSqliteSaver.from_conn_string(str(settings.checkpoint_db)) as saver:
@@ -47,16 +48,17 @@ async def run_demo(thread_id: str) -> None:
             )
             turns.append(turn)
             stored = await graph.aget_state(config_for(thread_id))
-    meta = {
-        "fecha": datetime.now().isoformat(timespec="seconds"),
-        "hilo": thread_id,
-        "modelo": settings.model,
-        "recursion_limit": RECURSION_LIMIT,
-        "contexto_max_tokens": CONTEXT_MAX_TOKENS,
-        "checkpointer": f"AsyncSqliteSaver ({settings.checkpoint_db.name})",
-        "mensajes_en_el_hilo": len(stored.values["messages"]),
-    }
-    json_path, log_path = write_trace(TRACES_DIR, thread_id, meta, turns)
+        meta = {
+            "fecha": started,
+            "hilo": thread_id,
+            "modelo": settings.model,
+            "recursion_limit": RECURSION_LIMIT,
+            "contexto_max_tokens": CONTEXT_MAX_TOKENS,
+            "checkpointer": f"AsyncSqliteSaver ({settings.checkpoint_db.name})",
+            "mensajes_en_el_hilo": len(stored.values["messages"]),
+        }
+        # Written after every turn, so a failure in the follow-up keeps the first one.
+        json_path, log_path = write_trace(TRACES_DIR, thread_id, meta, turns)
     logger.info("\nTraza: %s y %s", json_path, log_path)
 
 
