@@ -1,0 +1,10 @@
+.venv/
+.env
+__pycache__/
+*.py[cod]
+.DS_Store
+# Base SQLite del checkpointer: guarda las conversaciones de cada hilo
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.sqlite-journal
