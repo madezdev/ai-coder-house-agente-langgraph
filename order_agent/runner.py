@@ -1,6 +1,8 @@
 """Runs one turn of a thread with astream and records each ReAct step as it happens."""
 
+import asyncio
 import time
+import weakref
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
@@ -14,6 +16,10 @@ from order_agent.graph import RECURSION_LIMIT
 ACTION = "accion"
 OBSERVATION = "observacion"
 ANSWER = "respuesta"
+
+# Two turns at once on one thread would start from the same checkpoint, and the second write
+# would drop the first turn's messages. Turns of a thread run one after another.
+_thread_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
 
 
 @dataclass
@@ -53,14 +59,15 @@ def describe(message: AnyMessage, number: int) -> dict:
             "resultado": message.text,
             "error": message.status == "error",
         }
-    if isinstance(message, AIMessage) and message.tool_calls:
+    if isinstance(message, AIMessage) and (message.tool_calls or message.invalid_tool_calls):
+        # The args of a malformed call are the text the model wrote, not a dict.
         return {
             "paso": number,
             "tipo": ACTION,
             "razonamiento": message.text,
             "llamadas": [
                 {"herramienta": call["name"], "args": call["args"], "id": call["id"]}
-                for call in message.tool_calls
+                for call in [*message.tool_calls, *message.invalid_tool_calls]
             ],
             "tokens": _tokens(message),
         }
@@ -70,6 +77,32 @@ def describe(message: AnyMessage, number: int) -> dict:
         "texto": message.text,
         "tokens": _tokens(message) if isinstance(message, AIMessage) else None,
     }
+
+
+def _lock_for(thread_id: str) -> asyncio.Lock:
+    lock = _thread_locks.get(thread_id)
+    if lock is None:
+        lock = _thread_locks[thread_id] = asyncio.Lock()
+    return lock
+
+
+async def _stream(
+    graph: CompiledStateGraph,
+    turn: Turn,
+    recursion_limit: int,
+    on_step: Callable[[dict], None] | None,
+) -> None:
+    async for update in graph.astream(
+        {"messages": [HumanMessage(turn.question)]},
+        config_for(turn.thread_id, recursion_limit),
+        stream_mode="updates",
+    ):
+        for output in update.values():
+            for message in (output or {}).get("messages", []):
+                step = describe(message, len(turn.steps) + 1)
+                turn.steps.append(step)
+                if on_step:
+                    on_step(step)
 
 
 async def run_turn(
@@ -83,17 +116,8 @@ async def run_turn(
     turn = Turn(thread_id=thread_id, question=question)
     started = time.perf_counter()
     try:
-        async for update in graph.astream(
-            {"messages": [HumanMessage(question)]},
-            config_for(thread_id, recursion_limit),
-            stream_mode="updates",
-        ):
-            for output in update.values():
-                for message in (output or {}).get("messages", []):
-                    step = describe(message, len(turn.steps) + 1)
-                    turn.steps.append(step)
-                    if on_step:
-                        on_step(step)
+        async with _lock_for(thread_id):
+            await _stream(graph, turn, recursion_limit, on_step)
     except GraphRecursionError:
         turn.stopped_by_limit = True
         turn.answer = (

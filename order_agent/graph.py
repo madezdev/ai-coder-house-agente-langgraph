@@ -1,6 +1,9 @@
 """Cyclic ReAct graph: the model decides, the tools act, and the loop repeats until it answers.
 
 START -> modelo --tools_condition--> tools -> modelo -> ... -> END
+
+When the model writes tool arguments that are not valid JSON, the model node answers those
+calls with an error itself and the graph goes back to the model.
 """
 
 from collections.abc import Sequence
@@ -10,7 +13,7 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemM
 from langchain_core.messages.utils import count_tokens_approximately, trim_messages
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.graph import START, MessagesState, StateGraph
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 
@@ -23,6 +26,8 @@ TOOLS_NODE = "tools"  # the name tools_condition routes to
 RECURSION_LIMIT = 10
 # The checkpoint keeps the whole thread; the model only sees the last messages that fit here.
 CONTEXT_MAX_TOKENS = 3000
+# msgpack, which the checkpointer stores messages with, has no integers beyond 64 bits.
+STORABLE_INTS = range(-(2**63), 2**63)
 
 SYSTEM_PROMPT = """Sos el asistente de atención al cliente de una tienda online.
 Respondés sobre clientes y pedidos solo con lo que devuelven las herramientas: no inventes datos.
@@ -46,6 +51,11 @@ class AgentState(MessagesState):
     """
 
 
+def _all_calls(message: AIMessage) -> list[dict]:
+    """Valid and malformed tool calls: ChatOpenAI sends both back to the API as tool calls."""
+    return [*message.tool_calls, *message.invalid_tool_calls]
+
+
 def drop_unanswered_tool_calls(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
     """Leaves out tool calls without a result, which the chat API rejects.
 
@@ -56,10 +66,9 @@ def drop_unanswered_tool_calls(messages: Sequence[AnyMessage]) -> list[AnyMessag
     dropped: set[str] = set()
     kept: list[AnyMessage] = []
     for message in messages:
-        if isinstance(message, AIMessage) and any(
-            call["id"] not in answered for call in message.tool_calls
-        ):
-            dropped.update(call["id"] for call in message.tool_calls)
+        calls = _all_calls(message) if isinstance(message, AIMessage) else []
+        if any(call["id"] not in answered for call in calls):
+            dropped.update(call["id"] for call in calls)
             continue
         if isinstance(message, ToolMessage) and message.tool_call_id in dropped:
             continue
@@ -92,6 +101,59 @@ def context_window(
     return history[last_question:]
 
 
+def _storable(value: object) -> object:
+    return str(value) if isinstance(value, int) and value not in STORABLE_INTS else value
+
+
+def storable_reply(reply: AIMessage) -> AIMessage:
+    """Passes integers too big for the checkpointer as text; the tool still validates them.
+
+    A customer number of 21 digits is valid JSON, but msgpack cannot store it, and the
+    checkpoint write would fail before the tool could answer that the customer does not exist.
+    """
+    tool_calls = [
+        {**call, "args": {key: _storable(value) for key, value in call["args"].items()}}
+        for call in reply.tool_calls
+    ]
+    return reply.model_copy(update={"tool_calls": tool_calls})
+
+
+def answer_malformed_calls(reply: AIMessage) -> list[AnyMessage]:
+    """The reply, plus an error result for each of its calls if any had arguments that are not JSON.
+
+    tools_condition only sees the valid calls, so a reply with malformed ones would end the turn
+    without an answer and leave those calls without a result. Every call of the reply gets an
+    error, the valid ones too, so the model asks again for all of them with valid arguments.
+    """
+    if not reply.invalid_tool_calls:
+        return [reply]
+    malformed = {call["id"] for call in reply.invalid_tool_calls}
+    errors = []
+    for call in _all_calls(reply):
+        name = call["name"] or "la herramienta"
+        reason = (
+            f"los argumentos de {name} no son un JSON válido"
+            if call["id"] in malformed
+            else f"no se ejecutó {name}: otra llamada del mismo paso tenía argumentos inválidos"
+        )
+        errors.append(
+            ToolMessage(
+                f"Error: {reason}. Volvé a pedirla con argumentos válidos.",
+                tool_call_id=call["id"],
+                name=call["name"],
+                status="error",
+            )
+        )
+    return [reply, *errors]
+
+
+def route_after_model(state: AgentState) -> str:
+    """tools_condition decides, unless the model node already answered malformed calls."""
+    if isinstance(state["messages"][-1], ToolMessage):
+        return MODEL_NODE
+    return tools_condition(state)
+
+
 def build_graph(
     llm: BaseChatModel,
     tools: Sequence[BaseTool] = TOOLS,
@@ -105,12 +167,13 @@ def build_graph(
             SystemMessage(SYSTEM_PROMPT),
             *context_window(state["messages"], max_context_tokens),
         ]
-        return {"messages": [await llm_with_tools.ainvoke(prompt)]}
+        reply = storable_reply(await llm_with_tools.ainvoke(prompt))
+        return {"messages": answer_malformed_calls(reply)}
 
     builder = StateGraph(AgentState)
     builder.add_node(MODEL_NODE, call_model)
     builder.add_node(TOOLS_NODE, ToolNode(tools))
     builder.add_edge(START, MODEL_NODE)
-    builder.add_conditional_edges(MODEL_NODE, tools_condition)
+    builder.add_conditional_edges(MODEL_NODE, route_after_model, [TOOLS_NODE, MODEL_NODE, END])
     builder.add_edge(TOOLS_NODE, MODEL_NODE)
     return builder.compile(checkpointer=checkpointer)
